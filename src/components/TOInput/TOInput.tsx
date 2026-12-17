@@ -1,9 +1,307 @@
-import React, {createContext, RefObject, useRef } from 'react';
+import React, {createContext, RefObject, useCallback, useEffect, useRef } from 'react';
 import { useTOContext } from '../../hooks';
 import { EndEvent, MoveEvent, StartEvent, TangibleObject, TangibleObjectData } from '../../types';
 import { TOMonitorContext, useTOMonitorProvider } from '../TOMonitor';
 import {Matrix} from 'ts-matrix'
 
+
+function touchStartAndTouchEndProduceClick(touchStart : React.Touch, touchEnd : React.Touch, maxDistanceForClick : number) : boolean{
+  //console.log("Testing for click : ", touchStart, touchEnd);
+  if(touchStart.identifier !== touchEnd.identifier){
+    return false;
+  }
+
+  if(((touchStart.pageX - touchEnd.pageX)**2 + (touchStart.pageY - touchEnd.pageY)**2) > maxDistanceForClick **2){
+    return false;
+  }
+
+  return true;
+
+}
+
+function findNextShiftedTouchIdentifier(touchInfos : Record<number, TouchInfo>) : number{
+
+  let identifier = 0;
+
+  const shiftedIdentifiers = [];
+
+  for (const [, touchInfo] of Object.entries(touchInfos)) {
+    if(touchInfo.shiftedTouchIdentifier !== undefined && touchInfo.TOId === undefined){
+      shiftedIdentifiers.push(touchInfo.shiftedTouchIdentifier);
+    }
+  }
+
+  while (shiftedIdentifiers.includes(identifier)) {
+    identifier ++;
+  }
+
+  return identifier;
+  
+}
+
+
+function buildDistanceMatrixWithNewTouch(touchesToEvaluate : React.Touch[]) : Matrix | null{
+
+  /*
+  console.log(currentTouchList, newTouch);
+
+  let identifierInTOList : number[] = []
+  tangibleObjects!.forEach(
+    (TO) => {
+      if(TO.touchA){
+        identifierInTOList.push(TO.touchA.identifier);
+      }
+      if(TO.touchB){
+        identifierInTOList.push(TO.touchB.identifier);
+      }
+      if(TO.touchC){
+        identifierInTOList.push(TO.touchC.identifier);
+      }
+    }
+  )
+
+  let touchesToEvaluate : React.Touch[] = [newTouch];
+  
+
+  for(let i = 0; i < currentTouchList.length; i++){
+    if(!identifierInTOList.includes(currentTouchList[i].identifier)){
+      touchesToEvaluate.push(currentTouchList[i]);
+    }
+  }
+  */
+
+  if(touchesToEvaluate.length < 3){
+    return null;
+  }
+
+  let values : number[][] = [];
+
+  let maxIdentifier = touchesToEvaluate[0].identifier;
+  for(let i = 1; i < touchesToEvaluate.length; i++){
+    if(touchesToEvaluate[i].identifier > maxIdentifier){
+      maxIdentifier = touchesToEvaluate[i].identifier;
+    }
+  }
+
+  for(let i = 0; i < maxIdentifier + 1; i++){
+    values[i] = [];
+    for(let j = 0; j < maxIdentifier + 1; j++){
+      values[i][j] = -1000;
+    }
+  }
+
+  for(let i = 0; i < touchesToEvaluate.length; i++){
+    const touch1 = touchesToEvaluate[i];
+    for(let j = 0; j < touchesToEvaluate.length; j++){
+      const touch2 = touchesToEvaluate[j];
+      if(j === i){
+        values[touch1.identifier][touch2.identifier] = 0;
+      }
+      values[touch1.identifier][touch2.identifier] = Math.sqrt((touch1.clientX - touch2.clientX)**2 + (touch1.clientY - touch2.clientY)**2);
+    }
+  }
+
+  //console.log(values);
+
+  return new Matrix(maxIdentifier + 1, maxIdentifier + 1, values);
+}
+
+
+
+//propagate a TouchEvent with the list TouchIdentifiers that changed during the event but remove all the touch ids that belong to TO.
+//the touches are send with their ids shifted such as the target sees the touchs as there were no tangible object on the table
+function propagateTouchEvent(touchInfos : Record<number, TouchInfo>, touchType: string, changedTouchIdentifiers : number[], target : EventTarget){
+  let touches : Touch[] = [];
+  let changedTouches : Touch[] = [];
+  let targetTouches : Touch[] = [];
+
+  for (const [, touchInfo] of Object.entries(touchInfos)) {
+
+    //only propagate touches that do not belong to TO i.e touches with shiftedTouchIdentifier
+    if(touchInfo.TOId !== undefined || touchInfo.shiftedTouchIdentifier === undefined){
+      continue;
+    }
+
+    //create touch with shifted identifiers 
+    const touch = new Touch({
+      identifier : touchInfo.shiftedTouchIdentifier,
+      target,
+      clientX : touchInfo.lastTouch.clientX,
+      clientY : touchInfo.lastTouch.clientY,
+      pageX : touchInfo.lastTouch.pageX,
+      pageY : touchInfo.lastTouch.pageY,
+      screenX : touchInfo.lastTouch.screenX,
+      screenY : touchInfo.lastTouch.screenY,
+    });
+
+    touches.push(touch);
+    
+    if(changedTouchIdentifiers.includes(touchInfo.touchIdentifier)){
+      changedTouches.push(touch);
+      targetTouches.push(touch);
+    }
+    
+  }
+  
+  target.dispatchEvent(new TouchEvent(touchType, {
+    touches,
+    targetTouches,
+    view: window,
+    cancelable: true,
+    bubbles: true,
+    changedTouches
+  }));
+}
+  
+
+function isPatternInMatrix(distanceMatrix : Matrix, patternMatrix : Matrix, eps : number = 0.1) : void | [number, number[][][]]{
+
+  //console.log("Recherche de ", patternMatrix);
+  //console.log("dans ", distanceMatrix);
+
+  let matchMatrix : number[][][] = [];
+
+  let totalDistance = 0;
+
+  if(!distanceMatrix){
+    return;
+  }
+
+  if(patternMatrix.columns === 0 || patternMatrix.rows === 0){
+    return;
+  }
+
+  let patternWasFound = true;
+  
+  //On parcourt toutes les colonnes de la petite matrice
+  for(let i1 = 0; i1 < patternMatrix.columns; i1++){
+    let columnWasFound = true;
+    let columnMinDif = Number.MAX_VALUE;
+    
+    //On crée une liste qui va contenir les matchs de la colonne et qui va les stocker dans la matchingMatrix seulement
+    //si on trouve la colonne
+
+    let tempColumnMatchingMatrix = [];
+    let tempColumnMatchingMatrixWithMinDif = null;
+
+    //On parcourt toutes les colonnes de la grande matrice
+    //On les compare toutes entre elles
+    for(let i2 = 0; i2 < distanceMatrix.columns; i2 ++){
+      columnWasFound = true;
+      let columnTotalDif = 0;
+
+      //Pour cela on  parcourt toutes les cases de la colonne de la petite matrice
+      for(let j1 = 0; j1 < patternMatrix.rows; j1 ++){
+        //et on les compare avec toutes les cases de la colonne de la grande matrice
+        let valueWasFound = false;
+        let minDif = Number.MAX_VALUE;
+        let rowWithMinDif = 0;
+        //console.log(`Recherche de ${patternMatrix.at(i1, j1)} en ${i1}, ${j1} dans la colonne ${i2} de la grande matrice`);
+        for(let j2 = 0; j2 < distanceMatrix.rows; j2 ++){
+          
+          // Si la case de la petite matrice match avec une de celle de la grande matrice on continue la recherche dans cette
+          // colonne de la grande matrice
+          let dif = Math.abs(patternMatrix.at(i1, j1) - distanceMatrix.at(i2, j2));
+          if(dif < eps){
+            if(dif < minDif){
+              minDif = dif;
+              rowWithMinDif = j2;
+            }
+            //On note le match dans la tempColumnMatchingMatrix
+            //console.log(`La valeur ${patternMatrix.at(i1, j1)} en ${i1}, ${j1} de la patternMatrix a été trouvée dans la colonne ${i2} de la grande matrice avec une dif de ${dif}`);
+            
+            valueWasFound = true;
+          }
+        }
+        if(!valueWasFound){
+          //Si aucune value dans la colonne de la grande matrice n'a été trouvée, on peut exclure cette colonne
+          //console.log(`La valeur ${patternMatrix.at(i1, j1)} en ${i1}, ${j1} de la patternMatrix n'a pas été trouvée dans la colonne ${i2} de la grande matrice`);
+          columnWasFound = false;
+          // On passe à la prochaine colonne de la grande matrice à checker
+          break;
+        }
+        else{
+          tempColumnMatchingMatrix[j1] = [i2, rowWithMinDif];
+          columnTotalDif += minDif;
+        }
+      }
+
+      //Si la colonne de la petite a été trouvé on arrete les recherches dans la grande et on stocke la tempColumnMatchingMatrix
+      // dans la matchMatrix finale
+
+      
+      if(columnWasFound){
+        if(columnTotalDif < columnMinDif){
+          columnMinDif = columnTotalDif;
+          tempColumnMatchingMatrixWithMinDif = tempColumnMatchingMatrix;
+        }
+
+        //console.log(`La colonne ${i1} de la patternMatrix a été trouvée dans la colonne ${i2} de la grande matrice avec une dif de ${columnTotalDif}`);
+        
+      }
+    }
+    
+    //Si la colonne de la petite n'a jamais été trouvé dans la grande, on arrete les recherches et le pattern n'est pas trouvé.
+    if(!columnWasFound){
+      //console.log(`La colonne ${i1} de la patternMatrix n'a pas été trouvée`);
+      patternWasFound = false;
+      break
+    }
+    else{
+      if(tempColumnMatchingMatrixWithMinDif != null){
+        matchMatrix[i1] = tempColumnMatchingMatrixWithMinDif;
+        totalDistance += columnMinDif;
+      }
+    }
+
+  }
+
+  //TODO: Verifier la matchMatrix
+  //console.log(matchMatrix);
+
+  if(!patternWasFound){
+    //console.log(`Le pattern n'a pas été trouvée`);
+    return;
+  }
+
+  return [totalDistance, matchMatrix];
+}
+
+function createTOAccordingToMatchMatrix(touchInfos : Record<number, TouchInfo>, id: string, matchMatrix : number[][][], realDistAB : number, realDistBC : number, realDistCA : number) : void | TangibleObject{
+
+  //console.log(currentTouchList);
+
+  if(matchMatrix.length === 0){
+    return;
+  }
+
+  if(matchMatrix[0].length === 0){
+    return;
+  }
+
+  if(matchMatrix.length !== 3){
+    return;
+  }
+
+  if(matchMatrix[0].length !== 3){
+    return;
+  }
+
+  for(let i = 0; i < matchMatrix.length; i++ ){
+    //console.log(matchMatrix[i][0][1], "!==", matchMatrix[i][1][1], "&&", matchMatrix[i][1][1], "!==", matchMatrix[i][2][1], "&&", matchMatrix[i][2][1], "!==", matchMatrix[i][0][1]);
+    if(matchMatrix[i][0][1] !== matchMatrix[i][1][1] && matchMatrix[i][1][1] !== matchMatrix[i][2][1] && matchMatrix[i][2][1] !== matchMatrix[i][0][1]){
+      const touchA = touchInfos[matchMatrix[i][0][1]].touchStart;
+      const touchB = touchInfos[matchMatrix[i][1][1]].touchStart;
+      const touchC = touchInfos[matchMatrix[i][2][1]].touchStart;
+      
+      //console.log(touchA, touchB, touchC);
+
+      if(touchA !== null && touchB != null && touchC != null){
+        return new TangibleObject(id, touchA, touchB, touchC, realDistAB, realDistBC, realDistCA);
+      }
+    }
+  }
+}
 
 export type TouchHandlingMode = "Standard" | "TOOnly" | "RetainStartEvent"
 
@@ -31,7 +329,9 @@ export const TouchInfosContext = createContext<RefObject<Record<number, TouchInf
 
 export const TOInput = function TOInput({ children, precision, touchHandlingMode = "Standard", tangibleObjectDataList, simulateClicks = false, maxDistanceForClick = 20}: Props) {
  
-  
+  console.log("TOInput Rerender");
+
+
   const { tangibleObjects, setTangibleObjets } = useTOContext();
   const [
     dispatchMonitorEvent,
@@ -40,11 +340,11 @@ export const TOInput = function TOInput({ children, precision, touchHandlingMode
 
   const touchInfos = useRef<Record<number, TouchInfo>>({});
 
+  const lastTouchMove = useRef<React.TouchEvent | undefined>(null);
 
   const lastSetTangibleObjetsDate = useRef(0);
 
-  const delayBetweenSetTangibleObjets = 10;
-  
+  const delayBetweenSetTangibleObjets = 1000/60; 
 
   function handleTouchStart(event : React.TouchEvent){
 
@@ -141,15 +441,15 @@ export const TOInput = function TOInput({ children, precision, touchHandlingMode
           else{
             //propogate the event and stop holding it
             touchInfos.current[event.changedTouches[0].identifier].touchStartOnHold = false;
-            touchInfos.current[event.changedTouches[0].identifier].shiftedTouchIdentifier = findNextShiftedTouchIdentifier();
-            propagateTouchEvent("touchstart", [event.changedTouches[0].identifier], event.target);
+            touchInfos.current[event.changedTouches[0].identifier].shiftedTouchIdentifier = findNextShiftedTouchIdentifier(touchInfos.current);
+            propagateTouchEvent(touchInfos.current, "touchstart", [event.changedTouches[0].identifier], event.target);
           }
         }
         //if no start event was added in 50ms, propogate the event and strop holding it
         else{
           touchInfos.current[event.changedTouches[0].identifier].touchStartOnHold = false;
-          touchInfos.current[event.changedTouches[0].identifier].shiftedTouchIdentifier = findNextShiftedTouchIdentifier();
-          propagateTouchEvent("touchstart", [event.changedTouches[0].identifier], event.target);
+          touchInfos.current[event.changedTouches[0].identifier].shiftedTouchIdentifier = findNextShiftedTouchIdentifier(touchInfos.current);
+          propagateTouchEvent(touchInfos.current, "touchstart", [event.changedTouches[0].identifier], event.target);
         }
       }, 50);
     }
@@ -178,7 +478,7 @@ export const TOInput = function TOInput({ children, precision, touchHandlingMode
 
       //else if there is no TO, let the event propagate normaly 
       else if (!tangibleObjects || tangibleObjects.length === 0){
-        touchInfos.current[event.changedTouches[0].identifier].shiftedTouchIdentifier = findNextShiftedTouchIdentifier();
+        touchInfos.current[event.changedTouches[0].identifier].shiftedTouchIdentifier = findNextShiftedTouchIdentifier(touchInfos.current);
         return;
       }
 
@@ -186,16 +486,27 @@ export const TOInput = function TOInput({ children, precision, touchHandlingMode
       else{
         event.stopPropagation();
         if(touchHandlingMode !== "TOOnly"){
-          touchInfos.current[event.changedTouches[0].identifier].shiftedTouchIdentifier = findNextShiftedTouchIdentifier();
-          propagateTouchEvent("touchstart", [event.changedTouches[0].identifier], event.target);
+          touchInfos.current[event.changedTouches[0].identifier].shiftedTouchIdentifier = findNextShiftedTouchIdentifier(touchInfos.current);
+          propagateTouchEvent(touchInfos.current, "touchstart", [event.changedTouches[0].identifier], event.target);
         }
       }
     }
   }
 
-  function handleTouchMove(event : React.TouchEvent){
+  const handleTouchMove = (event: React.TouchEvent) => {
+    lastTouchMove.current = event
+  };
+
+  /*
+  const handleTouchMove = useCallback((event : React.TouchEvent) : void => {
+
+    //const dateStart = Date.now();
 
     // Has to be quick to not delay the touches
+
+    if(event === undefined){
+      return;
+    }
 
 
     for(let i = 0; i < event.changedTouches.length; i++){
@@ -289,14 +600,17 @@ export const TOInput = function TOInput({ children, precision, touchHandlingMode
       //throttling setTangibleObjets
       const now = Date.now();
       if(now - lastSetTangibleObjetsDate.current >= delayBetweenSetTangibleObjets){
+        //console.log("Setting Tangible objects");
         lastSetTangibleObjetsDate.current = now;
-        console.log("Setting Tangible objects");
+        
         setTangibleObjets([... tangibleObjects]);
       }
     }
 
     //stop the propagation because there is a least one TO in tangibleObjects so the touch identifiers need to be shifted
     event.stopPropagation();
+
+    //console.log("Handle Touch move execution in", Date.now() - dateStart);
 
     //if TOOnly mode no need to propagate new touch events
     if(touchHandlingMode === "TOOnly"){
@@ -307,11 +621,14 @@ export const TOInput = function TOInput({ children, precision, touchHandlingMode
       return;
     }
 
-    propagateTouchEvent("touchmove", changedTouchesIdentifiersNotBelongingToTO, event.target);
+    propagateTouchEvent(touchInfos.current, "touchmove", changedTouchesIdentifiersNotBelongingToTO, event.target);
+
+    
 
     return;
 
-  }
+  }, [tangibleObjects, dispatchMonitorEvent]);
+  */
 
   function handleTouchEnd(event : React.TouchEvent){
 
@@ -341,12 +658,12 @@ export const TOInput = function TOInput({ children, precision, touchHandlingMode
         let touchStartOnHold = touchInfos.current[event.changedTouches[i].identifier].touchStartOnHold;
 
         if(touchStartOnHold){
-          propagateTouchEvent("touchStart", [event.changedTouches[i].identifier], correspondingTouchStart.target);
+          propagateTouchEvent(touchInfos.current, "touchStart", [event.changedTouches[i].identifier], correspondingTouchStart.target);
         }
         
         //Simulate click if there is at least one tangible object
         if(simulateClicks && tangibleObjects && tangibleObjects.length > 0){
-          let produceClick = touchStartAndTouchEndProduceClick(correspondingTouchStart, event.changedTouches[i]);
+          let produceClick = touchStartAndTouchEndProduceClick(correspondingTouchStart, event.changedTouches[i], maxDistanceForClick);
           if(produceClick){
             console.log("Click on ", event.target);
             let clickEvent = new MouseEvent("click" , {
@@ -440,7 +757,7 @@ export const TOInput = function TOInput({ children, precision, touchHandlingMode
     }
 
 
-    propagateTouchEvent("touchend", changedTouchesIdentifiersNotBelongingToTO, event.target);
+    propagateTouchEvent(touchInfos.current, "touchend", changedTouchesIdentifiersNotBelongingToTO, event.target);
 
     /*
     //get all the touches not belonging to a TO
@@ -546,6 +863,149 @@ export const TOInput = function TOInput({ children, precision, touchHandlingMode
       */
   }
 
+  
+  useEffect(() => {
+
+    let animationFrame: number;
+
+    const mainLoop = () => {
+      animationFrame = requestAnimationFrame(mainLoop);
+
+      let event = lastTouchMove.current;
+
+      if(event == null){
+        return;
+      }
+  
+  
+      for(let i = 0; i < event.changedTouches.length; i++){
+        //storing the last touches
+        touchInfos.current[event.changedTouches[i].identifier].lastTouch = event.changedTouches[i];
+      }
+      
+      
+      // If there are no TO, do nothing to the touchmove event
+  
+      if(!tangibleObjects || tangibleObjects.length === 0){
+        return;
+      }
+  
+      // List that stores all the changed touches identifiers that are not part of a TO
+      let changedTouchesIdentifiersNotBelongingToTO : number[] = [];
+  
+      // List that stores all the TO that will move thanks to the touchmove event
+      let tangibleObjectsToMove : TangibleObject[] = [];
+  
+      // Looping though every changed touch i.e. every touch that moved in the touchmove event
+      // This is less efficient than looping though every TO first and then every changed touch, but 
+      // it is needed to go though every changed touch to find out which are not part of a TO
+      // so ultimatly it is faster to do it that way
+      for(let i = 0; i < event.changedTouches.length; i++){
+  
+        //only check the touches that have not been associated with a TO
+        if(touchInfos.current[event.changedTouches[i].identifier].TOId === undefined){
+          //changedTouchesNotBelongingToTO.push(event.changedTouches[i])
+          changedTouchesIdentifiersNotBelongingToTO.push(event.changedTouches[i].identifier);
+          continue;
+        }
+        
+        //Looping though every TO to see if the touch is part of a TO
+        for(let TO of tangibleObjects){
+          if(TO.touchA && TO.touchA.identifier === event.changedTouches[i].identifier){
+            //If so, update the pos of the touch in the TO
+            TO.setTouchA(event.changedTouches[i]);
+  
+            //And store the TO in tangibleObjectsToMove because it has moved
+            if(!tangibleObjectsToMove.includes(TO)){
+              tangibleObjectsToMove.push(TO);
+            }
+            
+            
+            continue;
+          }
+          //Same for touchB
+          else if(TO.touchB && TO.touchB.identifier === event.changedTouches[i].identifier){
+            TO.setTouchB(event.changedTouches[i]);
+            if(!tangibleObjectsToMove.includes(TO)){
+              tangibleObjectsToMove.push(TO);
+            }
+            
+            continue;
+          }
+  
+          //Same for touchC
+          else if(TO.touchC && TO.touchC.identifier === event.changedTouches[i].identifier){
+            TO.setTouchC(event.changedTouches[i]);
+            if(!tangibleObjectsToMove.includes(TO)){
+              tangibleObjectsToMove.push(TO);
+            }
+            
+            continue;
+          }
+        }
+        
+        //If the touch is not part of a TO, put it in the changedTouchesNotBelongingToTO
+        //The touch is also converted to a non React Touch in order to be accepted by the dispatchEvent method.
+        //The identifier of the touch is also shifted to ignore the touch identifiers that belong to a TO
+        //For example :
+        //If the touch identifier received were [0, 1, 2, 3] and the touches 0, 1, 2 all belong to a TO, the identifiers
+        //that the target compotent recieves are just [0]. The touch 3 is shifted to ignore the touch 0, 1, 2
+      }
+  
+  
+      //Send the TOMoveEvent to the child for each TO that had a touch that moved
+      tangibleObjectsToMove.forEach((TO) => {
+        const TOMoveEvent: MoveEvent = {
+          idTO: TO.id,
+          barycentre: TO.triangle.barycentre,
+          angle: TO.angle,
+          radius: TO.radius
+        };
+        dispatchMonitorEvent({ type: 'onTOMove', event: TOMoveEvent });
+      });
+  
+      //Update tangibleObjects if at least on TO moved
+      if(tangibleObjectsToMove.length > 0){
+        //throttling setTangibleObjets
+        const now = Date.now();
+        if(now - lastSetTangibleObjetsDate.current >= delayBetweenSetTangibleObjets){
+          //console.log("Setting Tangible objects");
+          lastSetTangibleObjetsDate.current = now;
+          
+          setTangibleObjets([... tangibleObjects]);
+        }
+      }
+  
+      //stop the propagation because there is a least one TO in tangibleObjects so the touch identifiers need to be shifted
+      event.stopPropagation();
+  
+      //console.log("Handle Touch move execution in", Date.now() - dateStart);
+  
+      //if TOOnly mode no need to propagate new touch events
+      if(touchHandlingMode === "TOOnly"){
+        return;
+      }
+  
+      if(changedTouchesIdentifiersNotBelongingToTO.length === 0){
+        return;
+      }
+  
+      propagateTouchEvent(touchInfos.current, "touchmove", changedTouchesIdentifiersNotBelongingToTO, event.target);
+  
+      
+      return;
+      
+    }
+
+
+    animationFrame = requestAnimationFrame(mainLoop);
+
+    
+      return () => cancelAnimationFrame(animationFrame);
+  }, []);
+
+  
+
   /*
   useEffect(() => {
 
@@ -566,43 +1026,11 @@ export const TOInput = function TOInput({ children, precision, touchHandlingMode
   }, [tangibleObjects]);
   */
 
-  function touchStartAndTouchEndProduceClick(touchStart : React.Touch, touchEnd : React.Touch) : boolean{
-    //console.log("Testing for click : ", touchStart, touchEnd);
-    if(touchStart.identifier !== touchEnd.identifier){
-      return false;
-    }
-
-    if(((touchStart.pageX - touchEnd.pageX)**2 + (touchStart.pageY - touchStart.pageY)**2) > maxDistanceForClick **2){
-      return false;
-    }
-
-    return true;
-
-  }
-
-  function findNextShiftedTouchIdentifier() : number{
-
-    let identifier = 0;
-
-    const shiftedIdentifiers = [];
-
-    for (const [, touchInfo] of Object.entries(touchInfos.current)) {
-      if(touchInfo.shiftedTouchIdentifier !== undefined && touchInfo.TOId === undefined){
-        shiftedIdentifiers.push(touchInfo.shiftedTouchIdentifier);
-      }
-    }
-
-    while (shiftedIdentifiers.includes(identifier)) {
-      identifier ++;
-    }
-
-    return identifier;
-    
-  }
+  
 
 
   
-  function createTOIfPossible(touchesToEvaluate : React.Touch[]) : boolean{
+  const createTOIfPossible = useCallback((touchesToEvaluate : React.Touch[]) : boolean => {
 
     //console.log(currentTouchList, touchesToEvaluate);
 
@@ -656,7 +1084,8 @@ export const TOInput = function TOInput({ children, precision, touchHandlingMode
       return false;
     }
       
-    const newTO = createTOAccordingToMatchMatrix( 
+    const newTO = createTOAccordingToMatchMatrix(
+      touchInfos.current,
       tangibleObjectDataWithMinDistance.id,
       matchMatrixWithMinDistance, 
       tangibleObjectDataWithMinDistance.distAB, 
@@ -691,274 +1120,12 @@ export const TOInput = function TOInput({ children, precision, touchHandlingMode
     return true;
       
     
-  }
+  }, [tangibleObjects, setTangibleObjets, dispatchMonitorEvent]);
 
-  function buildDistanceMatrixWithNewTouch(touchesToEvaluate : React.Touch[]) : Matrix | null{
-
-    /*
-    console.log(currentTouchList, newTouch);
-
-    let identifierInTOList : number[] = []
-    tangibleObjects!.forEach(
-      (TO) => {
-        if(TO.touchA){
-          identifierInTOList.push(TO.touchA.identifier);
-        }
-        if(TO.touchB){
-          identifierInTOList.push(TO.touchB.identifier);
-        }
-        if(TO.touchC){
-          identifierInTOList.push(TO.touchC.identifier);
-        }
-      }
-    )
-
-    let touchesToEvaluate : React.Touch[] = [newTouch];
-    
-
-    for(let i = 0; i < currentTouchList.length; i++){
-      if(!identifierInTOList.includes(currentTouchList[i].identifier)){
-        touchesToEvaluate.push(currentTouchList[i]);
-      }
-    }
-    */
-
-    if(touchesToEvaluate.length < 3){
-      return null;
-    }
-
-    let values : number[][] = [];
-
-    let maxIdentifier = touchesToEvaluate[0].identifier;
-    for(let i = 1; i < touchesToEvaluate.length; i++){
-      if(touchesToEvaluate[i].identifier > maxIdentifier){
-        maxIdentifier = touchesToEvaluate[i].identifier;
-      }
-    }
-
-    for(let i = 0; i < maxIdentifier + 1; i++){
-      values[i] = [];
-      for(let j = 0; j < maxIdentifier + 1; j++){
-        values[i][j] = -1000;
-      }
-    }
-
-    for(let i = 0; i < touchesToEvaluate.length; i++){
-      const touch1 = touchesToEvaluate[i];
-      for(let j = 0; j < touchesToEvaluate.length; j++){
-        const touch2 = touchesToEvaluate[j];
-        if(j === i){
-          values[touch1.identifier][touch2.identifier] = 0;
-        }
-        values[touch1.identifier][touch2.identifier] = Math.sqrt((touch1.clientX - touch2.clientX)**2 + (touch1.clientY - touch2.clientY)**2);
-      }
-    }
-
-    //console.log(values);
-
-    return new Matrix(maxIdentifier + 1, maxIdentifier + 1, values);
-  }
-
-  
-
-  //propagate a TouchEvent with the list TouchIdentifiers that changed during the event but remove all the touch ids that belong to TO.
-  //the touches are send with their ids shifted such as the target sees the touchs as there were no tangible object on the table
-  function propagateTouchEvent(touchType: string, changedTouchIdentifiers : number[], target : EventTarget){
-    let touches : Touch[] = [];
-    let changedTouches : Touch[] = [];
-    let targetTouches : Touch[] = [];
-
-    for (const [, touchInfo] of Object.entries(touchInfos.current)) {
-
-      //only propagate touches that do not belong to TO i.e touches with shiftedTouchIdentifier
-      if(touchInfo.TOId !== undefined || touchInfo.shiftedTouchIdentifier === undefined){
-        continue;
-      }
-
-      //create touch with shifted identifiers 
-      const touch = new Touch({
-        identifier : touchInfo.shiftedTouchIdentifier,
-        target,
-        clientX : touchInfo.lastTouch.clientX,
-        clientY : touchInfo.lastTouch.clientY,
-        pageX : touchInfo.lastTouch.pageX,
-        pageY : touchInfo.lastTouch.pageY,
-        screenX : touchInfo.lastTouch.screenX,
-        screenY : touchInfo.lastTouch.screenY,
-      });
-
-      touches.push(touch);
-      
-      if(changedTouchIdentifiers.includes(touchInfo.touchIdentifier)){
-        changedTouches.push(touch);
-        targetTouches.push(touch);
-      }
-      
-    }
-    
-    target.dispatchEvent(new TouchEvent(touchType, {
-      touches,
-      targetTouches,
-      view: window,
-      cancelable: true,
-      bubbles: true,
-      changedTouches
-    }));
-  }
-    
-
-  function isPatternInMatrix(distanceMatrix : Matrix, patternMatrix : Matrix, eps : number = 0.1) : void | [number, number[][][]]{
-
-    //console.log("Recherche de ", patternMatrix);
-    //console.log("dans ", distanceMatrix);
-
-    let matchMatrix : number[][][] = [];
-
-    let totalDistance = 0;
-
-    if(!distanceMatrix){
-      return;
-    }
-
-    if(patternMatrix.columns === 0 || patternMatrix.rows === 0){
-      return;
-    }
-
-    let patternWasFound = true;
-    
-    //On parcourt toutes les colonnes de la petite matrice
-    for(let i1 = 0; i1 < patternMatrix.columns; i1++){
-      let columnWasFound = true;
-      let columnMinDif = Number.MAX_VALUE;
-      
-      //On crée une liste qui va contenir les matchs de la colonne et qui va les stocker dans la matchingMatrix seulement
-      //si on trouve la colonne
-
-      let tempColumnMatchingMatrix = [];
-      let tempColumnMatchingMatrixWithMinDif = null;
-
-      //On parcourt toutes les colonnes de la grande matrice
-      //On les compare toutes entre elles
-      for(let i2 = 0; i2 < distanceMatrix.columns; i2 ++){
-        columnWasFound = true;
-        let columnTotalDif = 0;
-
-        //Pour cela on  parcourt toutes les cases de la colonne de la petite matrice
-        for(let j1 = 0; j1 < patternMatrix.rows; j1 ++){
-          //et on les compare avec toutes les cases de la colonne de la grande matrice
-          let valueWasFound = false;
-          let minDif = Number.MAX_VALUE;
-          let rowWithMinDif = 0;
-          //console.log(`Recherche de ${patternMatrix.at(i1, j1)} en ${i1}, ${j1} dans la colonne ${i2} de la grande matrice`);
-          for(let j2 = 0; j2 < distanceMatrix.rows; j2 ++){
-            
-            // Si la case de la petite matrice match avec une de celle de la grande matrice on continue la recherche dans cette
-            // colonne de la grande matrice
-            let dif = Math.abs(patternMatrix.at(i1, j1) - distanceMatrix.at(i2, j2));
-            if(dif < eps){
-              if(dif < minDif){
-                minDif = dif;
-                rowWithMinDif = j2;
-              }
-              //On note le match dans la tempColumnMatchingMatrix
-              //console.log(`La valeur ${patternMatrix.at(i1, j1)} en ${i1}, ${j1} de la patternMatrix a été trouvée dans la colonne ${i2} de la grande matrice avec une dif de ${dif}`);
-              
-              valueWasFound = true;
-            }
-          }
-          if(!valueWasFound){
-            //Si aucune value dans la colonne de la grande matrice n'a été trouvée, on peut exclure cette colonne
-            //console.log(`La valeur ${patternMatrix.at(i1, j1)} en ${i1}, ${j1} de la patternMatrix n'a pas été trouvée dans la colonne ${i2} de la grande matrice`);
-            columnWasFound = false;
-            // On passe à la prochaine colonne de la grande matrice à checker
-            break;
-          }
-          else{
-            tempColumnMatchingMatrix[j1] = [i2, rowWithMinDif];
-            columnTotalDif += minDif;
-          }
-        }
-
-        //Si la colonne de la petite a été trouvé on arrete les recherches dans la grande et on stocke la tempColumnMatchingMatrix
-        // dans la matchMatrix finale
-
-        
-        if(columnWasFound){
-          if(columnTotalDif < columnMinDif){
-            columnMinDif = columnTotalDif;
-            tempColumnMatchingMatrixWithMinDif = tempColumnMatchingMatrix;
-          }
-
-          //console.log(`La colonne ${i1} de la patternMatrix a été trouvée dans la colonne ${i2} de la grande matrice avec une dif de ${columnTotalDif}`);
-          
-        }
-      }
-      
-      //Si la colonne de la petite n'a jamais été trouvé dans la grande, on arrete les recherches et le pattern n'est pas trouvé.
-      if(!columnWasFound){
-        //console.log(`La colonne ${i1} de la patternMatrix n'a pas été trouvée`);
-        patternWasFound = false;
-        break
-      }
-      else{
-        if(tempColumnMatchingMatrixWithMinDif != null){
-          matchMatrix[i1] = tempColumnMatchingMatrixWithMinDif;
-          totalDistance += columnMinDif;
-        }
-      }
-
-    }
-
-    //TODO: Verifier la matchMatrix
-    //console.log(matchMatrix);
-
-    if(!patternWasFound){
-      //console.log(`Le pattern n'a pas été trouvée`);
-      return;
-    }
-
-    return [totalDistance, matchMatrix];
-  }
-
-  function createTOAccordingToMatchMatrix(id: string, matchMatrix : number[][][], realDistAB : number, realDistBC : number, realDistCA : number) : void | TangibleObject{
-
-    //console.log(currentTouchList);
-
-    if(matchMatrix.length === 0){
-      return;
-    }
-
-    if(matchMatrix[0].length === 0){
-      return;
-    }
-
-    if(matchMatrix.length !== 3){
-      return;
-    }
-
-    if(matchMatrix[0].length !== 3){
-      return;
-    }
-
-    for(let i = 0; i < matchMatrix.length; i++ ){
-      //console.log(matchMatrix[i][0][1], "!==", matchMatrix[i][1][1], "&&", matchMatrix[i][1][1], "!==", matchMatrix[i][2][1], "&&", matchMatrix[i][2][1], "!==", matchMatrix[i][0][1]);
-      if(matchMatrix[i][0][1] !== matchMatrix[i][1][1] && matchMatrix[i][1][1] !== matchMatrix[i][2][1] && matchMatrix[i][2][1] !== matchMatrix[i][0][1]){
-        const touchA = touchInfos.current[matchMatrix[i][0][1]].touchStart;
-        const touchB = touchInfos.current[matchMatrix[i][1][1]].touchStart;
-        const touchC = touchInfos.current[matchMatrix[i][2][1]].touchStart;
-        
-        //console.log(touchA, touchB, touchC);
-
-        if(touchA !== null && touchB != null && touchC != null){
-          return new TangibleObject(id, touchA, touchB, touchC, realDistAB, realDistBC, realDistCA);
-        }
-      }
-    }
-  }
   
   
   return (
-    <TouchInfosContext.Provider value={touchInfos}>
+    
       <TOMonitorContext.Provider value={registerMonitorListener}>
         <div
           id="input"
@@ -973,7 +1140,7 @@ export const TOInput = function TOInput({ children, precision, touchHandlingMode
           {children}
         </div>
       </TOMonitorContext.Provider>
-    </TouchInfosContext.Provider>
+    
   );
 };
 

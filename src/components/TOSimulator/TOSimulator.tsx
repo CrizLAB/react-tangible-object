@@ -30,6 +30,8 @@ export interface Props {
 
 export const TOSimulator = ({ children, tangibleObjectDataList} : Props) => {
 
+  console.log("TOSimulator Rerender");
+
   const [listDraggableTO, setListDraggableTO] = useState<React.ReactElement[]>([]);
   const [dictDraggableTO, setDictDraggableTO] = useState<{[id: string]:React.ReactElement}>({});
   const TOPointInfosList = useRef<TOPointInfos[]>([]);

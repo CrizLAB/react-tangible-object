@@ -19,6 +19,8 @@ export const UsingPositionExampleTO : React.FC<UsingPositionExampleTOProps> = ({
 
     const tangibleObjectDataList = useTangibleObjectDataStore((state) => state.tangibleObjectDataList);
 
+    console.log("UsingPositionExampleTO Rerender");
+
     return (
     <div>
         <TOContext>

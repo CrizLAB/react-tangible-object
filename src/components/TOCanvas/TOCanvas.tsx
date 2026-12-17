@@ -1,7 +1,6 @@
-import React, { useContext, useEffect, useRef } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { useTOContext } from '../../hooks';
 import { Triangle } from '../../types/triangle';
-import { TouchInfosContext } from '../TOInput';
 //import '../CSS/styleComponent.css'
 
 interface TOCanvasProps{
@@ -37,74 +36,27 @@ export function creaTriangle(
 
 export const TOCanvas: React.FC<TOCanvasProps> = ({ zIndex = 1 }) => {
   const { tangibleObjects } = useTOContext();
-  const touchInfosContext = useContext(TouchInfosContext);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const frameRef = useRef<number>(0);
 
-  const tangibleObjectsRef = useRef(tangibleObjects);
-  const touchInfosRef = useRef(touchInfosContext);
-
-  tangibleObjectsRef.current = tangibleObjects;
-  touchInfosRef.current = touchInfosContext;
+  console.log("TOCanvas Rerender");
 
   useEffect(() => {
     const ctx = canvasRef.current?.getContext('2d');
     if (!ctx) return;
 
-    const render = () => {
-      const { current: currentTouchInfos } = touchInfosRef;
-      const { current: currentTangibleObjects } = tangibleObjectsRef;
-
-      ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
-
-      ctx.fillStyle = 'black';
-      ctx.font = '14px monospace';
-      ctx.textBaseline = 'top';
-
-      let y = 5;
-      const touchInfos = currentTouchInfos?.current;
-      if (touchInfos) {
-        Object.values(touchInfos).forEach((touchInfo) => {
-          const {
-            touchIdentifier,
-            lastTouch,
-            shiftedTouchIdentifier,
-            TOId,
-            touchStartOnHold,
-          } = touchInfo;
-
-          const line = `ID:${touchIdentifier}  X:${Math.round(
-            lastTouch.clientX
-          )}  Y:${Math.round(lastTouch.clientY)}  ShiftedIdentifier:${
-            shiftedTouchIdentifier ?? '-'
-          }  TOId:${TOId ?? '-'}  StartEventOnHold:${touchStartOnHold}`;
-
-          ctx.fillText(line, 5, y);
-          y += 18;
-        });
-      }
-
-      if (currentTangibleObjects && currentTangibleObjects.length > 0) {
+    ctx.clearRect(0, 0, screen.width, screen.height);
+      if (tangibleObjects && tangibleObjects.length > 0) {
         const path = new Path2D();
-        for (let i = 0; i < currentTangibleObjects.length; i++) {
+        for (let i = 0; i < tangibleObjects.length; i++) {
           creaTriangle(
             ctx,
             path,
-            currentTangibleObjects[i].triangle,
-            currentTangibleObjects[i].angle
+            tangibleObjects[i].triangle,
+            tangibleObjects[i].angle
           );
         }
       }
-
-      frameRef.current = requestAnimationFrame(render);
-    };
-
-    frameRef.current = requestAnimationFrame(render);
-
-    return () => {
-      if (frameRef.current) cancelAnimationFrame(frameRef.current);
-    };
-  }, []);
+  }, [tangibleObjects]);
 
   return (
     <canvas
